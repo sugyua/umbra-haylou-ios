@@ -173,7 +173,7 @@ struct FaceTab: View {
     }
 
     func ecgY(_ ph: Double) -> Double {
-        let shape: [(Double, Double)] = [(0,0),(.12,0),(.16,.18),(.20,0),(.26,0),(.30,-.55),(.34,1),(.38,-.35),(.42,0),(.52,.28),(.62,0),(1,0)]
+        let shape: [(Double, Double)] = [(0,0),(0.12,0),(0.16,0.18),(0.20,0),(0.26,0),(0.30,-0.55),(0.34,1),(0.38,-0.35),(0.42,0),(0.52,0.28),(0.62,0),(1,0)]
         for i in 0..<(shape.count - 1) {
             let (ta, ya) = shape[i]; let (tb, yb) = shape[i + 1]
             if ph >= ta && ph <= tb { return ya + (yb - ya) * (ph - ta) / max(tb - ta, 0.000001) }
