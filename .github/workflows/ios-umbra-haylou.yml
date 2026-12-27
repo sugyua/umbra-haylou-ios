@@ -1,0 +1,62 @@
+name: Umbra Haylou iOS 0.1.0
+
+# App iPhone (nosso "Hello Haylou"): CoreBluetooth + previa UMBRA-01.
+# Build nao assinado, mesmo padrao do CompanionStudio/Destinia.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "UmbraHaylou/**"
+      - ".github/workflows/ios-umbra-haylou.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Xcode and iOS SDK
+        run: |
+          set -eux
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build Umbra Haylou IPA (unsigned)
+        run: |
+          set -eux
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          ROOT="/tmp/umbra-package"
+          APP="$ROOT/Payload/UmbraHaylou.app"
+          mkdir -p "$APP"
+          swiftc -parse-as-library \
+            -target arm64-apple-ios16.0 \
+            -sdk "$SDK" \
+            -O \
+            -framework SwiftUI \
+            -framework CoreBluetooth \
+            -framework UIKit \
+            -framework Foundation \
+            UmbraHaylou/App.swift UmbraHaylou/BLEManager.swift UmbraHaylou/ContentView.swift \
+            -o "$APP/UmbraHaylou"
+          cp UmbraHaylou/Info.plist "$APP/Info.plist"
+          cp UmbraHaylou/AppIcon60x60*.png "$APP/"
+          plutil -lint "$APP/Info.plist"
+          file "$APP/UmbraHaylou"
+          cd "$ROOT"
+          zip -qry /tmp/UmbraHaylou-iOS-unsigned.ipa Payload
+          unzip -tq /tmp/UmbraHaylou-iOS-unsigned.ipa
+          shasum -a 256 /tmp/UmbraHaylou-iOS-unsigned.ipa
+          unzip -l /tmp/UmbraHaylou-iOS-unsigned.ipa
+
+      - name: Upload Umbra Haylou IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: UmbraHaylou-iOS-unsigned
+          path: /tmp/UmbraHaylou-iOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
