@@ -11,7 +11,7 @@ on:
       - ".github/workflows/ios-umbra-haylou.yml"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-ipa:
@@ -60,3 +60,18 @@ jobs:
           path: /tmp/UmbraHaylou-iOS-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
+
+      - name: Publish release for Sugyua Store
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          cp UmbraHaylou/AppIcon60x60@3x.png /tmp/icon.png
+          gh release create umbra-haylou-v0.1.0 \
+            /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Umbra Haylou 0.1.0" \
+            --notes "Fase 1: busca/conexao BLE com o Haylou Solar Ultra (LS23), log do protocolo e previa animada UMBRA-01." \
+            || gh release upload umbra-haylou-v0.1.0 \
+            /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
+            --repo "$GITHUB_REPOSITORY" --clobber
