@@ -27,6 +27,7 @@ final class BLEManager: NSObject, ObservableObject {
     private let liveURL = "http://100.108.92.19:8791/log"
     private var pendingLines: [String] = []
     private var flushTimer: Timer?
+    private var commandTimer: Timer?
 
     override init() {
         super.init()
@@ -34,6 +35,9 @@ final class BLEManager: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.flushTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 self?.flushLiveLog()
+            }
+            self.commandTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                self?.pollCommands()
             }
         }
     }
@@ -281,6 +285,74 @@ extension BLEManager {
         default:
             // bateria ainda nao identificada: qualquer payload curto com % plausivel fica no log
             break
+        }
+    }
+}
+
+
+extension BLEManager {
+    // Canal de ordens: o Ultron escreve comandos no PC e o app executa sem reinstalar.
+    // GET http://PC:8791/commands -> [{"id":1,"action":"request","subject":97,"payload":[2,0,0]},
+    //                                {"id":2,"action":"write","uuid":"8001","hex":"6F 61 70 02 00 02 00 00 8F"},
+    //                                {"id":3,"action":"notify","uuid":"8002","on":true}]
+    func pollCommands() {
+        guard let url = URL(string: "http://100.108.92.19:8791/commands") else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self, let data = data,
+                  let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+            else { return }
+            let doneKey = "umbraDoneCommandIDs"
+            var done = Set(UserDefaults.standard.array(forKey: doneKey) as? [Int] ?? [])
+            for cmd in list {
+                guard let id = cmd["id"] as? Int, !done.contains(id) else { continue }
+                done.insert(id)
+                DispatchQueue.main.async { self.executeCommand(cmd) }
+            }
+            UserDefaults.standard.set(Array(done.suffix(200)), forKey: doneKey)
+        }.resume()
+    }
+
+    func executeCommand(_ cmd: [String: Any]) {
+        let action = cmd["action"] as? String ?? "?"
+        log("Ordem do Ultron #\(cmd["id"] ?? "?"): \(action)")
+        switch action {
+        case "request":
+            if let subject = cmd["subject"] as? Int {
+                let payload = (cmd["payload"] as? [Int] ?? []).map { UInt8($0 & 0xFF) }
+                sendRequest(subject: UInt8(subject & 0xFF), payload: payload)
+            }
+        case "write":
+            guard let p = connected,
+                  let uuidStr = cmd["uuid"] as? String,
+                  let hex = cmd["hex"] as? String else { log("Ordem write incompleta"); return }
+            let bytes = hex.split(separator: " ").compactMap { UInt8($0, radix: 16) }
+            for service in p.services ?? [] {
+                for ch in service.characteristics ?? [] where ch.uuid == CBUUID(string: uuidStr) {
+                    var i = 0
+                    while i < bytes.count {
+                        let chunk = Array(bytes[i..<min(i + 20, bytes.count)])
+                        p.writeValue(Data(chunk), for: ch, type: .withoutResponse)
+                        i += 20
+                    }
+                    log("Escrevi \(bytes.count) bytes em \(uuidStr): \(hex)")
+                    return
+                }
+            }
+            log("Caracteristica \(uuidStr) nao encontrada (conectado?)")
+        case "notify":
+            guard let p = connected, let uuidStr = cmd["uuid"] as? String else { return }
+            let on = cmd["on"] as? Bool ?? true
+            for service in p.services ?? [] {
+                for ch in service.characteristics ?? [] where ch.uuid == CBUUID(string: uuidStr) {
+                    p.setNotifyValue(on, for: ch)
+                    log("Notify \(uuidStr): \(on ? "ligar" : "desligar")")
+                    return
+                }
+            }
+        case "probe":
+            requestWatchData()
+        default:
+            log("Ordem desconhecida: \(action)")
         }
     }
 }
