@@ -148,7 +148,7 @@ struct FaceTab: View {
         }
         ctx.stroke(ecg, with: .color(green), style: StrokeStyle(lineWidth: 3*s, lineJoin: .round))
         // caixas de dados
-        let boxes = [("BPM", ble.heartRate.map { "\($0)" } ?? "--"),
+        let boxes: [(String, String)] = [("BPM", ble.heartRate.map { "\($0)" } ?? "--"),
                      ("PASSOS", ble.steps.map { "\($0)" } ?? "--"),
                      ("BATERIA", ble.battery.map { "\($0)%" } ?? "--")]
         for (i, box) in boxes.enumerated() {
