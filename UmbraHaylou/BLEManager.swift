@@ -234,6 +234,7 @@ extension BLEManager: CBPeripheralDelegate {
         let text = String(data: data, encoding: .utf8) ?? ""
         log("Valor \(characteristic.uuid.uuidString): \(hex)\(text.isEmpty ? "" : "  \"\(text)\"")")
         parseHaylouPacket(data)
+        if characteristic.uuid.uuidString.contains("0200") { handleSiFliNotify(data) }
         // Servicos padrao BLE: bateria 2A19, batimento 2A37
         if characteristic.uuid == CBUUID(string: "2A19"), let first = data.first {
             DispatchQueue.main.async { self.battery = Int(first) }
@@ -367,8 +368,215 @@ extension BLEManager {
             }
         case "probe":
             requestWatchData()
+        case "sifli_probe":
+            let pt = cmd["phoneType"] as? Int ?? 2
+            Task { await self.sifliProbe(phoneType: pt) }
+        case "push":
+            Task { await self.sifliPush() }
         default:
             log("Ordem desconhecida: \(action)")
         }
+    }
+}
+
+// MARK: - Push de mostrador SiFli (cateID 4, caracteristica 0200)
+// Protocolo: PROTOCOLO-PUSH-EXATO.md (Mosaic Link/HK8). Ordens via canal do PC:
+// {"action":"sifli_probe"} sonda ENTIRE_START; {"action":"push"} baixa push.json do PC e envia.
+extension BLEManager {
+    static var pushWaiters: [Int: CheckedContinuation<[UInt8], Never>] = [:]
+    static var pushBusy = false
+
+    func sifliChar() -> (CBPeripheral, CBCharacteristic)? {
+        guard let p = connected else { return nil }
+        for s in p.services ?? [] {
+            for ch in s.characteristics ?? [] where ch.uuid.uuidString.contains("0200") {
+                return (p, ch)
+            }
+        }
+        return nil
+    }
+
+    func handleSiFliNotify(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count >= 8, b[0] == 0x04 else { return }
+        let payload = Array(b[4...])
+        guard payload.count >= 4 else { return }
+        let cmd = Int(payload[0]) | Int(payload[1]) << 8
+        if let waiter = BLEManager.pushWaiters.removeValue(forKey: cmd) {
+            waiter.resume(returning: payload)
+        }
+    }
+
+    func crc32Mpeg2(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in bytes {
+            crc ^= UInt32(byte) << 24
+            for _ in 0..<8 {
+                crc = (crc & 0x8000_0000) != 0 ? (crc << 1) ^ 0x04C1_1DB7 : crc << 1
+            }
+        }
+        return crc
+    }
+
+    func alignCRC(_ bytes: [UInt8]) -> [UInt8] {
+        var out = bytes
+        while out.count % 4 != 0 { out.append(0) }
+        let crc = crc32Mpeg2(out)
+        out += [UInt8(crc & 0xFF), UInt8((crc >> 8) & 0xFF),
+                UInt8((crc >> 16) & 0xFF), UInt8((crc >> 24) & 0xFF)]
+        return out
+    }
+
+    func u16le(_ v: Int) -> [UInt8] { [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)] }
+    func u32le(_ v: Int) -> [UInt8] {
+        [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)]
+    }
+
+    // Fragmenta payload no framing SiFli e escreve sem resposta (MTU cap 247).
+    func sifliWrite(_ payload: [UInt8]) async {
+        guard let (p, ch) = sifliChar() else { log("Push: sem caracteristica 0200"); return }
+        let mtu = min(p.maximumWriteValueLength(for: .withoutResponse), 247)
+        var frames: [[UInt8]] = []
+        if payload.count <= mtu - 7 {
+            frames.append([0x04, 0x00] + u16le(payload.count) + payload)
+        } else {
+            var offset = 0
+            var first = true
+            while offset < payload.count {
+                let cap = first ? mtu - 7 : mtu - 5
+                let take = min(cap, payload.count - offset)
+                let last = offset + take >= payload.count
+                if first {
+                    frames.append([0x04, 0x01] + u16le(payload.count) + Array(payload[offset..<offset + take]))
+                } else {
+                    frames.append([0x04, last ? 0x03 : 0x02] + Array(payload[offset..<offset + take]))
+                }
+                offset += take
+                first = false
+            }
+        }
+        for frame in frames {
+            p.writeValue(Data(frame), for: ch, type: .withoutResponse)
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    func sifliSendWait(cmd: Int, data: [UInt8], expect: Int, timeoutSec: Double = 30) async -> [UInt8]? {
+        let payload = u16le(cmd) + u16le(data.count) + data
+        return await withTaskGroup(of: [UInt8]?.self) { group in
+            group.addTask {
+                await withCheckedContinuation { (cont: CheckedContinuation<[UInt8], Never>) in
+                    BLEManager.pushWaiters[expect] = cont
+                    Task { await self.sifliWrite(payload) }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            if first == nil { BLEManager.pushWaiters.removeValue(forKey: expect) }
+            return first
+        }
+    }
+
+    func resultOf(_ resp: [UInt8]?) -> Int? {
+        guard let r = resp, r.count >= 4 else { return nil }
+        return Int(r[2]) | Int(r[3]) << 8
+    }
+
+    // Sonda: ENTIRE_START com total pequeno, le resposta, nao envia arquivo nem ENTIRE_END.
+    func sifliProbe(phoneType: Int = 2) async {
+        guard let (p, ch) = sifliChar() else { log("Sonda: nao conectado/sem 0200"); return }
+        p.setNotifyValue(true, for: ch)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        log("Sonda ENTIRE_START (phoneType=\(phoneType))...")
+        let data = u16le(0) + [UInt8(phoneType)] + u32le(16)
+        let resp = await sifliSendWait(cmd: 0, data: data, expect: 1, timeoutSec: 15)
+        if let resp = resp {
+            log("Sonda resposta: \(resp.map { String(format: "%02X", $0) }.joined(separator: " ")) result=\(resultOf(resp) ?? -1)")
+        } else {
+            log("Sonda: SEM resposta em 15s")
+        }
+    }
+
+    // Push completo: baixa http://PC:8791/push.json {"files":[{"path":"/dyn/...","b64":"..."}]}
+    func sifliPush() async {
+        guard !BLEManager.pushBusy else { log("Push ja em andamento"); return }
+        BLEManager.pushBusy = true
+        defer { BLEManager.pushBusy = false }
+        guard let (p, ch) = sifliChar() else { log("Push: nao conectado/sem 0200"); return }
+        guard let url = URL(string: "http://100.108.92.19:8791/push.json"),
+              let (jsonData, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              let filesRaw = obj["files"] as? [[String: Any]] else {
+            log("Push: nao baixei push.json do PC"); return
+        }
+        var files: [(path: String, bytes: [UInt8])] = []
+        for f in filesRaw {
+            guard let path = f["path"] as? String, let b64 = f["b64"] as? String,
+                  let d = Data(base64Encoded: b64) else { continue }
+            files.append((path, alignCRC([UInt8](d))))
+        }
+        files.sort { $0.bytes.count > $1.bytes.count }
+        let total = files.reduce(0) { $0 + $1.bytes.count }
+        log("Push: \(files.count) arquivos, total alinhado \(total) bytes")
+        p.setNotifyValue(true, for: ch)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+
+        let phoneType = obj["phoneType"] as? Int ?? 2
+        let startData = u16le(0) + [UInt8(phoneType)] + u32le(total)
+        guard let resp = await sifliSendWait(cmd: 0, data: startData, expect: 1),
+              resultOf(resp) == 0 else {
+            log("Push abortado no ENTIRE_START result=\(resultOf(nil) ?? -1)"); return
+        }
+        var version = 0, blockLength = 2048, maxData = 2048
+        if resp.count >= 14 {
+            maxData = Int(resp[4]) | Int(resp[5]) << 8
+            version = Int(resp[6]) | Int(resp[7]) << 8
+            blockLength = Int(resp[8]) | Int(resp[9]) << 8
+        }
+        let slice = min(2048, maxData > 0 ? maxData : 2048)
+        log("ENTIRE_START ok: version=\(version) blockLength=\(blockLength) slice=\(slice)")
+        if version > 0 {
+            let blocks = files.reduce(0) { $0 + ($1.bytes.count + blockLength - 1) / blockLength }
+            let r = await sifliSendWait(cmd: 13, data: u32le(blocks), expect: 14)
+            guard resultOf(r) == 0 else { log("Push abortado no FILE_SPACE"); return }
+            log("FILE_SPACE ok (\(blocks) blocos)")
+        }
+        for (idx, file) in files.enumerated() {
+            let pathBytes = [UInt8](file.path.utf8)
+            let fsData = u32le(file.bytes.count) + u16le(pathBytes.count) + pathBytes
+            let r = await sifliSendWait(cmd: 2, data: fsData, expect: 3)
+            guard resultOf(r) == 0 else {
+                log("Push abortado FILE_START \(file.path) result=\(resultOf(r) ?? -1)"); return
+            }
+            var index = 1, offset = 0, guardCount = 0
+            while offset < file.bytes.count {
+                guardCount += 1
+                if guardCount > 10000 { log("Push abortado: loop de fatias"); return }
+                let take = min(slice, file.bytes.count - offset)
+                let chunk = Array(file.bytes[offset..<offset + take])
+                let rd = await sifliSendWait(cmd: 4, data: u32le(index) + chunk, expect: 5)
+                if resultOf(rd) == 0 {
+                    offset += take; index += 1
+                } else if resultOf(rd) == 4, let rd = rd, rd.count >= 8 {
+                    let expected = Int(rd[4]) | Int(rd[5]) << 8 | Int(rd[6]) << 16 | Int(rd[7]) << 24
+                    log("Retransmitir \(file.path) do indice \(expected)")
+                    index = expected; offset = (index - 1) * slice
+                } else {
+                    log("Push abortado FILE_DATA \(file.path) idx \(index) result=\(resultOf(rd) ?? -1)")
+                    return
+                }
+            }
+            let re = await sifliSendWait(cmd: 6, data: [], expect: 7)
+            guard resultOf(re) == 0 else {
+                log("Push abortado FILE_END \(file.path) result=\(resultOf(re) ?? -1)"); return
+            }
+            log("Push arquivo \(idx + 1)/\(files.count) ok: \(file.path)")
+        }
+        let rend = await sifliSendWait(cmd: 8, data: [], expect: 9, timeoutSec: 60)
+        log("Push ENTIRE_END result=\(resultOf(rend) ?? -1) — confira a lista de mostradores")
     }
 }
