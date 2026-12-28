@@ -124,12 +124,11 @@ final class BLEManager: NSObject, ObservableObject {
     func requestWatchData() {
         // assuntos conhecidos (ZeTime/Gadgetbridge) + sondas de leitura p/ bateria
         let probes: [(UInt8, [UInt8])] = [
-            (0x02, [0x01, 0x00]), (0x52, [0x01, 0x00]),
-            (0x54, [0x02, 0x00, 0x00]), (0x61, [0x02, 0x00, 0x00]),
-            (0x41, [0x01, 0x00]), (0x43, [0x01, 0x00]), (0x50, [0x01, 0x00]),
-            (0x03, [0x01, 0x00]), (0x05, [0x01, 0x00]), (0x08, [0x01, 0x00]),
-            (0x0A, [0x01, 0x00]), (0x0B, [0x01, 0x00]), (0x0C, [0x01, 0x00]),
-            (0x16, [0x01, 0x00]),
+            (0x08, [0x01, 0x00]),               // bateria (confirmado)
+            (0x54, [0x02, 0x00, 0x00]),         // atividade/passos
+            (0xBE, [0x01, 0x00]),               // historico de BPM
+            (0x61, [0x02, 0x00, 0x00]),         // batimento
+            (0x03, [0x01, 0x00]),               // modelo
         ]
         for (idx, probe) in probes.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(idx) * 0.7) { [weak self] in
@@ -282,8 +281,25 @@ extension BLEManager {
                     DispatchQueue.main.async { self.heartRate = v }
                 }
             }
+        case (0x08, 0x80): // bateria confirmada 27/12: payload 00 <pct> 00 (0x33 = 51%)
+            if payload.count >= 2 {
+                let pct = Int(payload[1])
+                log("Bateria interpretada: \(pct)%")
+                DispatchQueue.main.async { self.battery = pct }
+            }
+        case (0xBE, 0x80): // historico de BPM: registros 07 <bpm> ...; fica o ultimo
+            var last: Int? = nil
+            var i = 0
+            while i + 1 < payload.count {
+                if payload[i] == 0x07, (35...210).contains(Int(payload[i + 1])) {
+                    last = Int(payload[i + 1]); i += 2
+                } else { i += 1 }
+            }
+            if let bpm = last {
+                log("BPM do historico (BE): \(bpm)")
+                DispatchQueue.main.async { if self.heartRate == nil { self.heartRate = bpm } }
+            }
         default:
-            // bateria ainda nao identificada: qualquer payload curto com % plausivel fica no log
             break
         }
     }
