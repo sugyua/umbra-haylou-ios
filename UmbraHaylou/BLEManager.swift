@@ -16,13 +16,24 @@ final class BLEManager: NSObject, ObservableObject {
     @Published var battery: Int? = nil
     @Published var heartRate: Int? = nil
     @Published var logLines: [String] = []
+    @Published var liveLogOn = true
+    @Published var liveLogStatus = "log ao vivo: ligando"
 
     private var central: CBCentralManager!
     private var connected: CBPeripheral?
+    // Canal do log ao vivo (ntfy): o Ultron le daqui em tempo real.
+    private let liveTopic = "umbra-haylou-a41d485f4062"
+    private var pendingLines: [String] = []
+    private var flushTimer: Timer?
 
     override init() {
         super.init()
         central = CBCentralManager(delegate: self, queue: nil)
+        DispatchQueue.main.async {
+            self.flushTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                self?.flushLiveLog()
+            }
+        }
     }
 
     var logText: String { logLines.joined(separator: "\n") }
@@ -30,7 +41,33 @@ final class BLEManager: NSObject, ObservableObject {
     func log(_ msg: String) {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
         let line = "[\(f.string(from: Date()))] \(msg)"
-        DispatchQueue.main.async { self.logLines.append(line) }
+        DispatchQueue.main.async {
+            self.logLines.append(line)
+            if self.liveLogOn { self.pendingLines.append(line) }
+        }
+    }
+
+    func flushLiveLog() {
+        guard liveLogOn, !pendingLines.isEmpty,
+              let url = URL(string: "https://ntfy.sh/\(liveTopic)") else { return }
+        let batch = pendingLines.joined(separator: "\n")
+        pendingLines.removeAll()
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Umbra Haylou log", forHTTPHeaderField: "Title")
+        req.httpBody = batch.data(using: .utf8)
+        URLSession.shared.dataTask(with: req) { [weak self] _, response, error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    self?.liveLogStatus = "log ao vivo: erro \(error.localizedDescription)"
+                } else if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                    let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+                    self?.liveLogStatus = "log ao vivo: enviado \(f.string(from: Date()))"
+                } else {
+                    self?.liveLogStatus = "log ao vivo: resposta inesperada"
+                }
+            }
+        }.resume()
     }
 
     func startScan() {

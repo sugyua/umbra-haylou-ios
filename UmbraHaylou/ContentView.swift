@@ -61,6 +61,11 @@ struct WatchTab: View {
                     }
                 }
                 HStack {
+                    Toggle("Log ao vivo p/ Ultron", isOn: $ble.liveLogOn).font(.footnote)
+                    Spacer()
+                    Text(ble.liveLogStatus).font(.caption2).foregroundStyle(.secondary)
+                }
+                HStack {
                     Text("Log do protocolo").font(.headline)
                     Spacer()
                     Button("Copiar") { UIPasteboard.general.string = ble.logText }
