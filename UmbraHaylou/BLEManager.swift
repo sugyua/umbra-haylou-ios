@@ -369,8 +369,16 @@ extension BLEManager {
         case "probe":
             requestWatchData()
         case "sifli_probe":
-            let pt = cmd["phoneType"] as? Int ?? 2
-            Task { await self.sifliProbe(phoneType: pt) }
+            let pt = cmd["phoneType"] as? Int ?? 1
+            let tp = cmd["type"] as? Int ?? 5
+            let tt = cmd["total"] as? Int ?? 16
+            Task { await self.sifliProbe(phoneType: pt, type: tp, total: tt) }
+        case "sifli_path_test":
+            let pt = cmd["phoneType"] as? Int ?? 1
+            let tp = cmd["type"] as? Int ?? 5
+            let path = cmd["path"] as? String ?? ""
+            let size = cmd["size"] as? Int ?? 0
+            Task { await self.sifliPathTest(type: tp, phoneType: pt, path: path, size: size) }
         case "push":
             Task { await self.sifliPush() }
         default:
@@ -418,9 +426,9 @@ extension BLEManager {
         return crc
     }
 
-    func alignCRC(_ bytes: [UInt8]) -> [UInt8] {
+    func alignCRC(_ bytes: [UInt8], pad: UInt8 = 0) -> [UInt8] {
         var out = bytes
-        while out.count % 4 != 0 { out.append(0) }
+        while out.count % 4 != 0 { out.append(pad) }
         let crc = crc32Mpeg2(out)
         out += [UInt8(crc & 0xFF), UInt8((crc >> 8) & 0xFF),
                 UInt8((crc >> 16) & 0xFF), UInt8((crc >> 24) & 0xFF)]
@@ -487,12 +495,12 @@ extension BLEManager {
     }
 
     // Sonda: ENTIRE_START com total pequeno, le resposta, nao envia arquivo nem ENTIRE_END.
-    func sifliProbe(phoneType: Int = 2) async {
+    func sifliProbe(phoneType: Int = 1, type: Int = 5, total: Int = 16) async {
         guard let (p, ch) = sifliChar() else { log("Sonda: nao conectado/sem 0200"); return }
         p.setNotifyValue(true, for: ch)
         try? await Task.sleep(nanoseconds: 500_000_000)
-        log("Sonda ENTIRE_START (phoneType=\(phoneType))...")
-        let data = u16le(0) + [UInt8(phoneType)] + u32le(16)
+        log("Sonda ENTIRE_START (type=\(type) phoneType=\(phoneType) total=\(total))...")
+        let data = u16le(type) + [UInt8(phoneType)] + u32le(total)
         let resp = await sifliSendWait(cmd: 0, data: data, expect: 1, timeoutSec: 15)
         if let resp = resp {
             log("Sonda resposta: \(resp.map { String(format: "%02X", $0) }.joined(separator: " ")) result=\(resultOf(resp) ?? -1)")
@@ -513,20 +521,25 @@ extension BLEManager {
               let filesRaw = obj["files"] as? [[String: Any]] else {
             log("Push: nao baixei push.json do PC"); return
         }
+        let raw = obj["raw"] as? Bool ?? false
+        let pad = UInt8(obj["pad"] as? Int ?? 0)
         var files: [(path: String, bytes: [UInt8])] = []
         for f in filesRaw {
             guard let path = f["path"] as? String, let b64 = f["b64"] as? String,
                   let d = Data(base64Encoded: b64) else { continue }
-            files.append((path, alignCRC([UInt8](d))))
+            files.append((path, raw ? [UInt8](d) : alignCRC([UInt8](d), pad: pad)))
         }
-        files.sort { $0.bytes.count > $1.bytes.count }
+        if (obj["order"] as? String) != "given" {
+            files.sort { $0.bytes.count > $1.bytes.count }
+        }
         let total = files.reduce(0) { $0 + $1.bytes.count }
         log("Push: \(files.count) arquivos, total alinhado \(total) bytes")
         p.setNotifyValue(true, for: ch)
         try? await Task.sleep(nanoseconds: 500_000_000)
 
-        let phoneType = obj["phoneType"] as? Int ?? 2
-        let startData = u16le(0) + [UInt8(phoneType)] + u32le(total)
+        let phoneType = obj["phoneType"] as? Int ?? 1
+        let pushType = obj["type"] as? Int ?? 5
+        let startData = u16le(pushType) + [UInt8(phoneType)] + u32le(total)
         guard let resp = await sifliSendWait(cmd: 0, data: startData, expect: 1),
               resultOf(resp) == 0 else {
             log("Push abortado no ENTIRE_START result=\(resultOf(nil) ?? -1)"); return
@@ -578,5 +591,31 @@ extension BLEManager {
         }
         let rend = await sifliSendWait(cmd: 8, data: [], expect: 9, timeoutSec: 60)
         log("Push ENTIRE_END result=\(resultOf(rend) ?? -1) — confira a lista de mostradores")
+    }
+}
+
+
+extension BLEManager {
+    // Teste de caminho: ENTIRE_START + FILE_SPACE + 1 FILE_START + TERMINATE. Nao envia dado.
+    func sifliPathTest(type: Int, phoneType: Int, path: String, size: Int) async {
+        guard let (p, ch) = sifliChar() else { log("PathTest: nao conectado/sem 0200"); return }
+        p.setNotifyValue(true, for: ch)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        log("PathTest type=\(type) phone=\(phoneType) path=\(path) size=\(size)")
+        let start = u16le(type) + [UInt8(phoneType)] + u32le(size)
+        let r1 = await sifliSendWait(cmd: 0, data: start, expect: 1, timeoutSec: 15)
+        log("PathTest ENTIRE_START result=\(resultOf(r1) ?? -1)")
+        guard resultOf(r1) == 0 else { return }
+        var blockLength = 2048
+        if let r1 = r1, r1.count >= 14 { blockLength = Int(r1[8]) | Int(r1[9]) << 8 }
+        let blocks = (size + blockLength - 1) / blockLength
+        let r2 = await sifliSendWait(cmd: 13, data: u32le(blocks), expect: 14, timeoutSec: 15)
+        log("PathTest FILE_SPACE result=\(resultOf(r2) ?? -1)")
+        let pathBytes = [UInt8](path.utf8)
+        let fs = u32le(size) + u16le(pathBytes.count) + pathBytes
+        let r3 = await sifliSendWait(cmd: 2, data: fs, expect: 3, timeoutSec: 15)
+        log("PathTest FILE_START result=\(resultOf(r3) ?? -1)  <-- caminho \(resultOf(r3) == 0 ? "ACEITO" : "recusado")")
+        await sifliWrite(u16le(12) + u16le(0))
+        log("PathTest TERMINATE enviado, nada gravado")
     }
 }
