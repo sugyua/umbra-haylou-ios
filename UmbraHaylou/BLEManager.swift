@@ -15,12 +15,14 @@ final class BLEManager: NSObject, ObservableObject {
     @Published var connectedName: String? = nil
     @Published var battery: Int? = nil
     @Published var heartRate: Int? = nil
+    @Published var steps: Int? = nil
     @Published var logLines: [String] = []
     @Published var liveLogOn = true
     @Published var liveLogStatus = "log ao vivo: ligando"
 
     private var central: CBCentralManager!
     private var connected: CBPeripheral?
+    private var writeChar: CBCharacteristic?
     // Log ao vivo: vai para o PC do Marcio via Tailscale, o Ultron le de la.
     private let liveURL = "http://100.108.92.19:8791/log"
     private var pendingLines: [String] = []
@@ -96,6 +98,42 @@ final class BLEManager: NSObject, ObservableObject {
         central.connect(device.peripheral, options: nil)
     }
 
+    // Protocolo Haylou/ZeTime: 6F + assunto + tipo(70=pedido) + tamanho(2 LE) + payload + 8F
+    func sendRequest(subject: UInt8, payload: [UInt8]) {
+        guard let p = connected, let ch = writeChar else {
+            log("Pedido \(String(format: "%02X", subject)): sem conexao/8001"); return
+        }
+        var msg: [UInt8] = [0x6F, subject, 0x70,
+                            UInt8(payload.count & 0xFF), UInt8(payload.count >> 8)]
+        msg += payload + [0x8F]
+        let hex = msg.map { String(format: "%02X", $0) }.joined(separator: " ")
+        log("Pedido -> 8001: \(hex)")
+        // protocolo pede pedacos de 20 bytes
+        var i = 0
+        while i < msg.count {
+            let chunk = Array(msg[i..<min(i + 20, msg.count)])
+            p.writeValue(Data(chunk), for: ch, type: .withoutResponse)
+            i += 20
+        }
+    }
+
+    func requestWatchData() {
+        // assuntos conhecidos (ZeTime/Gadgetbridge) + sondas de leitura p/ bateria
+        let probes: [(UInt8, [UInt8])] = [
+            (0x02, [0x01, 0x00]), (0x52, [0x01, 0x00]),
+            (0x54, [0x02, 0x00, 0x00]), (0x61, [0x02, 0x00, 0x00]),
+            (0x41, [0x01, 0x00]), (0x43, [0x01, 0x00]), (0x50, [0x01, 0x00]),
+            (0x03, [0x01, 0x00]), (0x05, [0x01, 0x00]), (0x08, [0x01, 0x00]),
+            (0x0A, [0x01, 0x00]), (0x0B, [0x01, 0x00]), (0x0C, [0x01, 0x00]),
+            (0x16, [0x01, 0x00]),
+        ]
+        for (idx, probe) in probes.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(idx) * 0.7) { [weak self] in
+                self?.sendRequest(subject: probe.0, payload: probe.1)
+            }
+        }
+    }
+
     func disconnect() {
         if let p = connected { central.cancelPeripheralConnection(p) }
     }
@@ -165,11 +203,20 @@ extension BLEManager: CBPeripheralDelegate {
             if ch.properties.contains(.notify) { props.append("notify") }
             if ch.properties.contains(.indicate) { props.append("indicate") }
             log("  Caracteristica \(ch.uuid.uuidString) [\(props.joined(separator: ","))]")
-            if ch.properties.contains(.notify) || ch.properties.contains(.indicate) {
+            if ch.uuid == CBUUID(string: "8001") { self.writeChar = ch }
+            if ch.uuid.uuidString.hasSuffix("6473-5F696C666973") {
+                log("  (notify SiFli nao ligado nesta versao: inunda o log)")
+            } else if ch.properties.contains(.notify) || ch.properties.contains(.indicate) {
                 peripheral.setNotifyValue(true, for: ch)
             }
             if ch.properties.contains(.read) {
                 peripheral.readValue(for: ch)
+            }
+        }
+        if service.uuid == CBUUID(string: "6006") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.log("Pedindo dados ao relogio (bateria/BPM/passos)...")
+                self?.requestWatchData()
             }
         }
     }
@@ -183,6 +230,7 @@ extension BLEManager: CBPeripheralDelegate {
         let hex = data.map { String(format: "%02X", $0) }.joined(separator: " ")
         let text = String(data: data, encoding: .utf8) ?? ""
         log("Valor \(characteristic.uuid.uuidString): \(hex)\(text.isEmpty ? "" : "  \"\(text)\"")")
+        parseHaylouPacket(data)
         // Servicos padrao BLE: bateria 2A19, batimento 2A37
         if characteristic.uuid == CBUUID(string: "2A19"), let first = data.first {
             DispatchQueue.main.async { self.battery = Int(first) }
@@ -197,5 +245,42 @@ extension BLEManager: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         log("Notify \(characteristic.uuid.uuidString): \(characteristic.isNotifying ? "ligado" : "desligado")\(error.map { " erro: \($0.localizedDescription)" } ?? "")")
+    }
+}
+
+
+extension BLEManager {
+    // Pacote: 6F assunto tipo tamanho(2 LE) payload 8F
+    func parseHaylouPacket(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count >= 6, b[0] == 0x6F, b[b.count - 1] == 0x8F else { return }
+        let subject = b[1], type = b[2]
+        let payload = Array(b[5..<(b.count - 1)])
+        func u32(_ o: Int) -> Int? {
+            guard payload.count >= o + 4 else { return nil }
+            return Int(payload[o]) | Int(payload[o+1]) << 8 | Int(payload[o+2]) << 16 | Int(payload[o+3]) << 24
+        }
+        switch (subject, type) {
+        case (0x61, 0x80): // batimento: ultimo byte do payload
+            if let bpm = payload.last, bpm > 0 {
+                log("BPM interpretado: \(bpm)")
+                DispatchQueue.main.async { self.heartRate = Int(bpm) }
+            }
+        case (0x54, 0x80): // atividade: pacote(2) epoch(4) passos(4) calorias(4) metros(4)
+            if let steps = u32(6) {
+                log("Passos interpretados: \(steps)")
+                DispatchQueue.main.async { self.steps = steps }
+            }
+        case (0x01, 0x81): // retorno geral; byte varia rapido: candidato a BPM ao vivo
+            if payload.count >= 1 {
+                let v = Int(payload[0])
+                if (35...210).contains(v) {
+                    DispatchQueue.main.async { self.heartRate = v }
+                }
+            }
+        default:
+            // bateria ainda nao identificada: qualquer payload curto com % plausivel fica no log
+            break
+        }
     }
 }

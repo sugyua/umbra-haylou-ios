@@ -34,7 +34,9 @@ struct WatchTab: View {
                         Text("Bateria: \(ble.battery.map { "\($0)%" } ?? "--")")
                         Spacer()
                         Text("BPM: \(ble.heartRate.map { "\($0)" } ?? "--")")
+                        Text("Passos: \(ble.steps.map { "\($0)" } ?? "--")")
                     }.font(.subheadline)
+                    Button("Pedir bateria/BPM/passos") { ble.requestWatchData() }
                     Button("Desconectar", role: .destructive) { ble.disconnect() }
                 } else {
                     HStack {
@@ -147,7 +149,7 @@ struct FaceTab: View {
         ctx.stroke(ecg, with: .color(green), style: StrokeStyle(lineWidth: 3*s, lineJoin: .round))
         // caixas de dados
         let boxes = [("BPM", ble.heartRate.map { "\($0)" } ?? "--"),
-                     ("PASSOS", "--"),
+                     ("PASSOS", ble.steps.map { "\($0)" } ?? "--"),
                      ("BATERIA", ble.battery.map { "\($0)%" } ?? "--")]
         for (i, box) in boxes.enumerated() {
             let x = 62.0 + Double(i) * 124
