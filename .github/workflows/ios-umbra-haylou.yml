@@ -1,4 +1,5 @@
 name: Umbra Haylou iOS 0.1.6
+# rebuild: cancelado na fila
 # rebuild 2: runs anteriores cancelados na fila do runner macOS
 
 # App iPhone (nosso "Hello Haylou"): CoreBluetooth + previa UMBRA-01.
