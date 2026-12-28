@@ -31,7 +31,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: nil)
+        central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: "br.sugyua.umbrahaylou.central"])
         DispatchQueue.main.async {
             self.flushTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 self?.flushLiveLog()
@@ -137,6 +137,26 @@ final class BLEManager: NSObject, ObservableObject {
         }
     }
 
+    // Relogio ja conectado no iOS nao aparece no scan: buscar conectado/salvo e reconectar.
+    func autoReconnectOrScan() {
+        let already = central.retrieveConnectedPeripherals(withServices: [CBUUID(string: "6006")])
+        if let p = already.first {
+            log("Relogio ja conectado no iOS: \(p.name ?? "?") — reconectando sem scan")
+            connected = p; p.delegate = self
+            central.connect(p, options: nil)
+            return
+        }
+        if let saved = UserDefaults.standard.string(forKey: "umbraWatchUUID"),
+           let uuid = UUID(uuidString: saved),
+           let p = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+            log("Reconectando no relogio salvo: \(p.name ?? saved)")
+            connected = p; p.delegate = self
+            central.connect(p, options: nil)
+            return
+        }
+        startScan()
+    }
+
     func disconnect() {
         if let p = connected { central.cancelPeripheralConnection(p) }
     }
@@ -148,7 +168,15 @@ extension BLEManager: CBCentralManagerDelegate {
         let s = names[min(central.state.rawValue, names.count - 1)]
         DispatchQueue.main.async { self.stateText = "Bluetooth: \(s)" }
         log("Estado do Bluetooth: \(s)")
-        if central.state == .poweredOn { startScan() }
+        if central.state == .poweredOn { autoReconnectOrScan() }
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+           let p = peripherals.first {
+            log("Estado BLE restaurado: \(p.name ?? "?")")
+            connected = p; p.delegate = self
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
@@ -174,6 +202,7 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         log("Conectado em \(peripheral.name ?? "?"). MTU max escrita: \(peripheral.maximumWriteValueLength(for: .withoutResponse)) bytes")
         DispatchQueue.main.async { self.connectedName = peripheral.name ?? "Relogio" }
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "umbraWatchUUID")
         peripheral.discoverServices(nil)
     }
 
