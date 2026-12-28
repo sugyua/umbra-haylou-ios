@@ -21,8 +21,8 @@ final class BLEManager: NSObject, ObservableObject {
 
     private var central: CBCentralManager!
     private var connected: CBPeripheral?
-    // Canal do log ao vivo (ntfy): o Ultron le daqui em tempo real.
-    private let liveTopic = "umbra-haylou-a41d485f4062"
+    // Log ao vivo: vai para o PC do Marcio via Tailscale, o Ultron le de la.
+    private let liveURL = "http://100.108.92.19:8791/log"
     private var pendingLines: [String] = []
     private var flushTimer: Timer?
 
@@ -49,7 +49,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     func flushLiveLog() {
         guard liveLogOn, !pendingLines.isEmpty,
-              let url = URL(string: "https://ntfy.sh/\(liveTopic)") else { return }
+              let url = URL(string: liveURL) else { return }
         let batch = pendingLines.joined(separator: "\n")
         pendingLines.removeAll()
         var req = URLRequest(url: url)

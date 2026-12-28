@@ -1,4 +1,4 @@
-name: Umbra Haylou iOS 0.1.1
+name: Umbra Haylou iOS 0.1.2
 # rebuild: run anterior cancelado na fila do runner macOS
 
 # App iPhone (nosso "Hello Haylou"): CoreBluetooth + previa UMBRA-01.
@@ -68,11 +68,11 @@ jobs:
         run: |
           set -eux
           cp UmbraHaylou/AppIcon60x60@3x.png /tmp/icon.png
-          gh release create umbra-haylou-v0.1.1 \
+          gh release create umbra-haylou-v0.1.2 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Umbra Haylou 0.1.1" \
-            --notes "0.1.1: log ao vivo para o Ultron (ntfy) + busca/conexao BLE com o LS23 e previa UMBRA-01." \
-            || gh release upload umbra-haylou-v0.1.1 \
+            --title "Umbra Haylou 0.1.2" \
+            --notes "0.1.2: log ao vivo para o PC via Tailscale + busca/conexao BLE com o LS23 e previa UMBRA-01." \
+            || gh release upload umbra-haylou-v0.1.2 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" --clobber
