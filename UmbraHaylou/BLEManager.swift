@@ -127,7 +127,7 @@ final class BLEManager: NSObject, ObservableObject {
             (0x08, [0x01, 0x00]),               // bateria (confirmado)
             (0x54, [0x02, 0x00, 0x00]),         // atividade/passos
             (0xBE, [0x01, 0x00]),               // historico de BPM
-            (0x61, [0x02, 0x00, 0x00]),         // batimento
+            (0x62, [0x01, 0x00]),               // BPM mais recente (confirmado)
             (0x03, [0x01, 0x00]),               // modelo
         ]
         for (idx, probe) in probes.enumerated() {
@@ -274,18 +274,18 @@ extension BLEManager {
                 log("Passos interpretados: \(steps)")
                 DispatchQueue.main.async { self.steps = steps }
             }
-        case (0x01, 0x81): // retorno geral; byte varia rapido: candidato a BPM ao vivo
-            if payload.count >= 1 {
-                let v = Int(payload[0])
-                if (35...210).contains(v) {
-                    DispatchQueue.main.async { self.heartRate = v }
-                }
-            }
+        case (0x01, 0x81): // dump de configuracao na conexao (sequencia fixa): NAO e BPM
+            break
         case (0x08, 0x80): // bateria confirmada 27/12: payload 00 <pct> 00 (0x33 = 51%)
             if payload.count >= 2 {
                 let pct = Int(payload[1])
                 log("Bateria interpretada: \(pct)%")
                 DispatchQueue.main.async { self.battery = pct }
+            }
+        case (0x62, 0x80): // BPM mais recente confirmado 27/12: payload 01 05 <epoch4> <bpm> (0x5D=93)
+            if let bpm = payload.last, (35...210).contains(Int(bpm)) {
+                log("BPM interpretado (62): \(bpm)")
+                DispatchQueue.main.async { self.heartRate = Int(bpm) }
             }
         case (0xBE, 0x80): // historico de BPM: registros 07 <bpm> ...; fica o ultimo
             var last: Int? = nil
