@@ -2,13 +2,18 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
+    @EnvironmentObject var ble: BLEManager
+    @Environment(\.scenePhase) private var phase
     var body: some View {
         TabView {
             WatchTab()
                 .tabItem { Label("Relogio", systemImage: "applewatch") }
+            HealthTab().tabItem { Label("Saúde", systemImage: "heart.fill") }
             FaceTab()
                 .tabItem { Label("Mostrador", systemImage: "umbrella.fill") }
         }
+        .onChange(of: phase) { if $0 == .active { ble.autoReconnectOrScan() } }
+        .tint(.green)
         .preferredColorScheme(.dark)
     }
 }
@@ -91,20 +96,42 @@ struct WatchTab: View {
 // MARK: - Previa animada da UMBRA-01 (desenhada no app, hora real)
 struct FaceTab: View {
     @EnvironmentObject var ble: BLEManager
+    @State private var selection = "UMBRA-01"
+    private var package: URL? {
+        Bundle.main.url(forResource: selection, withExtension: "json", subdirectory: "Faces")
+    }
+
     var body: some View {
-        VStack(spacing: 14) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                let t = timeline.date.timeIntervalSince1970
-                Canvas { ctx, size in drawFace(ctx, size, t) }
-                    .frame(width: 340, height: 340)
-            }
-            Text("UMBRA-01 — previa animada")
-                .font(.headline)
-            Text("O envio para o relogio entra na fase 2, depois do log da aba Relogio revelar o protocolo do LS23.")
-                .font(.footnote).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center).padding(.horizontal)
+        ScrollView {
+            VStack(spacing: 18) {
+                Picker("Mostrador", selection: $selection) {
+                    ForEach(["UMBRA-01", "UMBRA-02"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented)
+                TimelineView(.periodic(from: .now, by: selection == "UMBRA-01" ? 0.1 : 1)) { timeline in
+                    if selection == "UMBRA-01" {
+                        Canvas { ctx, size in drawFace(ctx, size, timeline.date.timeIntervalSince1970) }
+                    } else {
+                        ZStack {
+                            Circle().strokeBorder(Color.green, lineWidth: 4)
+                            VStack {
+                                Image(systemName: "waveform.path.ecg")
+                                Text(timeline.date, style: .time).font(.largeTitle.bold())
+                                Text("UMBRA-02").font(.caption.monospaced())
+                            }.foregroundStyle(.green)
+                        }
+                    }
+                }.aspectRatio(1, contentMode: .fit).accessibilityLabel("Prévia de " + selection)
+                Button(ble.pushBusy ? "SiFli ocupado" : "Enviar") {
+                    if let package = package { Task { await ble.sifliPush(package: package) } }
+                }.buttonStyle(.borderedProminent)
+                .disabled(package == nil || ble.connectedName == nil || ble.pushBusy)
+                Text("Antes de enviar, deixe outro mostrador ativo no relógio (não sobrescreva o ativo).")
+                    .font(.footnote).foregroundStyle(.orange)
+                Text(package == nil ? "Pacote ainda indisponível" :
+                     (ble.connectedName == nil ? "Conecte o relógio para enviar" : "Acompanhe o envio no log do relógio"))
+                    .font(.footnote)
+            }.padding()
         }
-        .padding()
     }
 
     func drawFace(_ ctx: GraphicsContext, _ size: CGSize, _ t: Double) {
@@ -186,5 +213,39 @@ struct FaceTab: View {
             if ph >= ta && ph <= tb { return ya + (yb - ya) * (ph - ta) / max(tb - ta, 0.000001) }
         }
         return 0
+    }
+}
+
+struct HealthTab: View {
+    @EnvironmentObject var ble: BLEManager
+    @Environment(\.scenePhase) private var phase
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(ble.connectedName ?? "Relógio desconectado") {
+                    metric("BPM", ble.heartRate)
+                    metric("Passos", ble.steps)
+                    metric("Bateria (%)", ble.battery)
+                    Text(ble.batteryEstimateText).font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Histórico da sessão") {
+                    ForEach(ble.healthHistory.indices, id: \.self) { Text(ble.healthHistory[$0]) }
+                }
+            }.navigationTitle("Saúde")
+        }.task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                ble.refreshHealth()
+                do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+            }
+        }
+    }
+
+    private func metric(_ label: String, _ value: Int?) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(value.map { String($0) } ?? "—").font(.largeTitle.monospacedDigit()).foregroundStyle(.green)
+        }.accessibilityElement(children: .combine)
     }
 }

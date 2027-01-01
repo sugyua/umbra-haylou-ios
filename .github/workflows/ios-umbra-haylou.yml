@@ -1,4 +1,4 @@
-name: Umbra Haylou iOS 0.1.8
+name: Umbra Haylou iOS 0.2.0
 # rebuild: cancelado na fila
 # rebuild 2: runs anteriores cancelados na fila do runner macOS
 
@@ -11,6 +11,7 @@ on:
     paths:
       - "UmbraHaylou/**"
       - ".github/workflows/ios-umbra-haylou.yml"
+      - "teste.py"
 
 permissions:
   contents: write
@@ -45,6 +46,8 @@ jobs:
             -framework Foundation \
             UmbraHaylou/App.swift UmbraHaylou/BLEManager.swift UmbraHaylou/ContentView.swift \
             -o "$APP/UmbraHaylou"
+          python3 teste.py --teste
+          python3 teste.py --empacotar "$APP/Faces"
           cp UmbraHaylou/Info.plist "$APP/Info.plist"
           cp UmbraHaylou/AppIcon60x60*.png "$APP/"
           plutil -lint "$APP/Info.plist"
@@ -69,11 +72,11 @@ jobs:
         run: |
           set -eux
           cp UmbraHaylou/AppIcon60x60@3x.png /tmp/icon.png
-          gh release create umbra-haylou-v0.1.8 \
+          gh release create umbra-haylou-v0.2.0 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Umbra Haylou 0.1.8" \
-            --notes "0.1.8: canal de ordens do PC (sem reinstalar) + bateria/BPM/passos + busca/conexao BLE com o LS23 e previa UMBRA-01." \
-            || gh release upload umbra-haylou-v0.1.8 \
+            --title "Umbra Haylou 0.2.0" \
+            --notes "0.2.0: galeria UMBRA-01/02 com envio pelo app (pacotes embutidos), aba Saude ao vivo com historico e estimativa de bateria, reconexao automatica reforcada, tema Umbrella. Canal de ordens do PC e log ao vivo mantidos." \
+            || gh release upload umbra-haylou-v0.2.0 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" --clobber

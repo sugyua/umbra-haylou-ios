@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CoreBluetooth
 
 struct FoundDevice: Identifiable {
@@ -13,12 +14,90 @@ final class BLEManager: NSObject, ObservableObject {
     @Published var scanning = false
     @Published var devices: [FoundDevice] = []
     @Published var connectedName: String? = nil
-    @Published var battery: Int? = nil
-    @Published var heartRate: Int? = nil
-    @Published var steps: Int? = nil
+    @Published var battery: Int? = nil { didSet { record("Bateria (%)", battery); updateBatteryEstimate(battery) } }
+    @Published var heartRate: Int? = nil { didSet { record("BPM", heartRate) } }
+    @Published var steps: Int? = nil { didSet { record("Passos", steps) } }
     @Published var logLines: [String] = []
     @Published var liveLogOn = true
     @Published var liveLogStatus = "log ao vivo: ligando"
+
+    @Published var healthHistory: [String] = []
+    @Published var batteryEstimateText = "Estimativa: coletando leituras"
+    @Published var pushBusy = false
+    private var manualDisconnect = false
+    private var retry: DispatchWorkItem?
+    private var retryDelay = 1
+    private var pushWaiters: [Int: ([UInt8]?) -> Void] = [:]
+
+    private func record(_ label: String, _ value: Int?) {
+        guard let value = value else { return }
+        healthHistory.insert("\(Date().formatted(date: .omitted, time: .standard))  \(label)  \(value)", at: 0)
+        healthHistory = Array(healthHistory.prefix(60))
+    }
+
+    func refreshHealth() {
+        guard writeChar != nil, connected?.state == .connected, !pushBusy else { return }
+        let probes: [(UInt8, [UInt8])] = [(0x08, [1, 0]), (0x54, [2, 0, 0]), (0x62, [1, 0])]
+        for (idx, probe) in probes.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(idx) * 0.7) { [weak self] in
+                self?.sendRequest(subject: probe.0, payload: probe.1)
+            }
+        }
+    }
+
+
+    // Estimativa de bateria (port de bateria_estimativa.py): trecho apos ultima
+    // recarga (subida >2pp), taxa ponta a ponta, sem chute sem queda observada.
+    private func updateBatteryEstimate(_ value: Int?) {
+        guard let value = value, (0...100).contains(value) else { return }
+        let key = "umbraBatteryReadings"
+        var readings: [[Double]] = []
+        if let data = UserDefaults.standard.data(forKey: key),
+           let decoded = try? JSONDecoder().decode([[Double]].self, from: data) { readings = decoded }
+        let now = Date().timeIntervalSince1970
+        if let last = readings.last, Int(last[1]) == value, now - last[0] < 3600 {
+            // mesma leitura recente: nao grava de novo
+        } else {
+            readings.append([now, Double(value)])
+            readings = Array(readings.suffix(500))
+            if let data = try? JSONEncoder().encode(readings) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
+        }
+        var trecho: [[Double]] = [readings[0]]
+        var minimo = readings[0][1]
+        var carregando = false
+        var pico: [Double]? = nil
+        var anterior = readings[0]
+        for ponto in readings.dropFirst() {
+            if ponto[1] > anterior[1] {
+                if ponto[1] - minimo > 2 {
+                    carregando = true; trecho = [ponto]; minimo = ponto[1]
+                }
+                if carregando, pico == nil || ponto[1] >= pico![1] { pico = ponto }
+            } else {
+                if carregando, let p = pico { trecho = [p]; minimo = p[1] }
+                carregando = false; pico = nil
+                trecho.append(ponto); minimo = min(minimo, ponto[1])
+            }
+            anterior = ponto
+        }
+        if carregando, let p = pico { trecho = [p] }
+        let alerta = value < 20 ? " — bateria baixa!" : ""
+        guard trecho.count >= 2 else {
+            batteryEstimateText = "Estimativa: coletando leituras" + alerta; return
+        }
+        let duracaoH = (trecho.last![0] - trecho.first![0]) / 3600
+        let queda = trecho.first![1] - trecho.last![1]
+        guard duracaoH > 0, queda > 0 else {
+            batteryEstimateText = "Estimativa: sem queda observada ainda" + alerta; return
+        }
+        let taxa = queda / (duracaoH / 24)
+        let dias = Double(value) / taxa
+        let confianca = (duracaoH >= 72 && queda >= 10) ? "alta" : (duracaoH >= 24 && queda >= 3) ? "média" : "baixa"
+        batteryEstimateText = String(format: "Estimativa: ~%.1f dias restantes (%.1f%%/dia, confiança %@)%@",
+                                     dias, taxa, confianca, alerta)
+    }
 
     private var central: CBCentralManager!
     private var connected: CBPeripheral?
@@ -95,6 +174,9 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     func connect(_ device: FoundDevice) {
+        manualDisconnect = false
+        retry?.cancel()
+        guard connected == nil || connected?.state == .disconnected else { return }
         stopScan()
         connected = device.peripheral
         device.peripheral.delegate = self
@@ -139,8 +221,16 @@ final class BLEManager: NSObject, ObservableObject {
 
     // Relogio ja conectado no iOS nao aparece no scan: buscar conectado/salvo e reconectar.
     func autoReconnectOrScan() {
+        guard central.state == .poweredOn, !manualDisconnect else { return }
+        if let p = connected {
+            if p.state == .connected {
+                if connectedName == nil { centralManager(central, didConnect: p) }
+                return
+            }
+            if p.state != .disconnected { return }
+        }
         let already = central.retrieveConnectedPeripherals(withServices: [CBUUID(string: "6006")])
-        if let p = already.first {
+        if let p = already.first(where: { $0.identifier.uuidString == UserDefaults.standard.string(forKey: "umbraWatchUUID") }) ?? (UserDefaults.standard.string(forKey: "umbraWatchUUID") == nil ? already.first : nil) {
             log("Relogio ja conectado no iOS: \(p.name ?? "?") — reconectando sem scan")
             connected = p; p.delegate = self
             central.connect(p, options: nil)
@@ -154,10 +244,30 @@ final class BLEManager: NSObject, ObservableObject {
             central.connect(p, options: nil)
             return
         }
-        startScan()
+        if !central.isScanning { startScan() }
+    }
+
+    private func lostConnection(_ peripheral: CBPeripheral) {
+        guard connected?.identifier == peripheral.identifier else { return }
+        connected = nil
+        writeChar = nil
+        connectedName = nil
+        battery = nil
+        heartRate = nil
+        steps = nil
+        for waiter in Array(pushWaiters.values) { waiter(nil) }
+        pushWaiters.removeAll()
+        retry?.cancel()
+        guard !manualDisconnect, central.state == .poweredOn else { return }
+        let work = DispatchWorkItem { [weak self] in self?.autoReconnectOrScan() }
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(retryDelay), execute: work)
+        retryDelay = min(30, retryDelay * 2)
     }
 
     func disconnect() {
+        manualDisconnect = true
+        retry?.cancel()
         if let p = connected { central.cancelPeripheralConnection(p) }
     }
 }
@@ -168,7 +278,12 @@ extension BLEManager: CBCentralManagerDelegate {
         let s = names[min(central.state.rawValue, names.count - 1)]
         DispatchQueue.main.async { self.stateText = "Bluetooth: \(s)" }
         log("Estado do Bluetooth: \(s)")
-        if central.state == .poweredOn { autoReconnectOrScan() }
+        if central.state == .poweredOn {
+            autoReconnectOrScan()
+        } else {
+            scanning = false
+            if let p = connected { lostConnection(p) }
+        }
     }
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
@@ -184,6 +299,10 @@ extension BLEManager: CBCentralManagerDelegate {
         let name = peripheral.name
             ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? "(sem nome)"
+        if !manualDisconnect, connected == nil,
+           peripheral.identifier.uuidString == UserDefaults.standard.string(forKey: "umbraWatchUUID") {
+            connect(FoundDevice(id: peripheral.identifier, name: name, rssi: RSSI.intValue, peripheral: peripheral))
+        }
         let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?
             .map { $0.uuidString }.joined(separator: ",") ?? "-"
         log("Achou: \(name) RSSI \(RSSI.intValue) servicos anunciados: \(services)")
@@ -201,18 +320,21 @@ extension BLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         log("Conectado em \(peripheral.name ?? "?"). MTU max escrita: \(peripheral.maximumWriteValueLength(for: .withoutResponse)) bytes")
-        DispatchQueue.main.async { self.connectedName = peripheral.name ?? "Relogio" }
+        connectedName = peripheral.name ?? "Relogio"
+        retryDelay = 1
+        retry?.cancel()
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "umbraWatchUUID")
         peripheral.discoverServices(nil)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        lostConnection(peripheral)
         log("Falha ao conectar: \(error?.localizedDescription ?? "sem detalhe")")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         log("Desconectado. \(error?.localizedDescription ?? "")")
-        DispatchQueue.main.async { self.connectedName = nil }
+        lostConnection(peripheral)
     }
 }
 
@@ -420,9 +542,6 @@ extension BLEManager {
 // Protocolo: PROTOCOLO-PUSH-EXATO.md (Mosaic Link/HK8). Ordens via canal do PC:
 // {"action":"sifli_probe"} sonda ENTIRE_START; {"action":"push"} baixa push.json do PC e envia.
 extension BLEManager {
-    static var pushWaiters: [Int: CheckedContinuation<[UInt8], Never>] = [:]
-    static var pushBusy = false
-
     func sifliChar() -> (CBPeripheral, CBCharacteristic)? {
         guard let p = connected else { return nil }
         for s in p.services ?? [] {
@@ -439,8 +558,8 @@ extension BLEManager {
         let payload = Array(b[4...])
         guard payload.count >= 4 else { return }
         let cmd = Int(payload[0]) | Int(payload[1]) << 8
-        if let waiter = BLEManager.pushWaiters.removeValue(forKey: cmd) {
-            waiter.resume(returning: payload)
+        if let waiter = pushWaiters.removeValue(forKey: cmd) {
+            waiter(payload)
         }
     }
 
@@ -470,9 +589,10 @@ extension BLEManager {
     }
 
     // Fragmenta payload no framing SiFli e escreve sem resposta (MTU cap 247).
-    func sifliWrite(_ payload: [UInt8]) async {
+    @MainActor func sifliWrite(_ payload: [UInt8]) async {
         guard let (p, ch) = sifliChar() else { log("Push: sem caracteristica 0200"); return }
         let mtu = min(p.maximumWriteValueLength(for: .withoutResponse), 247)
+        guard mtu > 7 else { log("MTU inválida"); return }
         var frames: [[UInt8]] = []
         if payload.count <= mtu - 7 {
             frames.append([0x04, 0x00] + u16le(payload.count) + payload)
@@ -498,23 +618,18 @@ extension BLEManager {
         }
     }
 
-    func sifliSendWait(cmd: Int, data: [UInt8], expect: Int, timeoutSec: Double = 30) async -> [UInt8]? {
+    @MainActor func sifliSendWait(cmd: Int, data: [UInt8], expect: Int, timeoutSec: Double = 30) async -> [UInt8]? {
         let payload = u16le(cmd) + u16le(data.count) + data
-        return await withTaskGroup(of: [UInt8]?.self) { group in
-            group.addTask {
-                await withCheckedContinuation { (cont: CheckedContinuation<[UInt8], Never>) in
-                    BLEManager.pushWaiters[expect] = cont
-                    Task { await self.sifliWrite(payload) }
-                }
+        return await withCheckedContinuation { continuation in
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.pushWaiters.removeValue(forKey: expect)?(nil)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSec * 1_000_000_000))
-                return nil
+            pushWaiters[expect] = { response in
+                timeout.cancel()
+                continuation.resume(returning: response)
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            if first == nil { BLEManager.pushWaiters.removeValue(forKey: expect) }
-            return first
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec, execute: timeout)
+            Task { await self.sifliWrite(payload) }
         }
     }
 
@@ -524,7 +639,10 @@ extension BLEManager {
     }
 
     // Sonda: ENTIRE_START com total pequeno, le resposta, nao envia arquivo nem ENTIRE_END.
-    func sifliProbe(phoneType: Int = 1, type: Int = 5, total: Int = 16) async {
+    @MainActor func sifliProbe(phoneType: Int = 1, type: Int = 5, total: Int = 16) async {
+        guard !pushBusy else { log("SiFli ocupado"); return }
+        pushBusy = true
+        defer { pushBusy = false }
         guard let (p, ch) = sifliChar() else { log("Sonda: nao conectado/sem 0200"); return }
         p.setNotifyValue(true, for: ch)
         try? await Task.sleep(nanoseconds: 500_000_000)
@@ -539,23 +657,32 @@ extension BLEManager {
     }
 
     // Push completo: baixa http://PC:8791/push.json {"files":[{"path":"/dyn/...","b64":"..."}]}
-    func sifliPush() async {
-        guard !BLEManager.pushBusy else { log("Push ja em andamento"); return }
-        BLEManager.pushBusy = true
-        defer { BLEManager.pushBusy = false }
+    @MainActor func sifliPush(package: URL? = nil) async {
+        guard !pushBusy else { log("Push ja em andamento"); return }
+        pushBusy = true
+        defer { pushBusy = false }
         guard let (p, ch) = sifliChar() else { log("Push: nao conectado/sem 0200"); return }
-        guard let url = URL(string: "http://100.108.92.19:8791/push.json"),
-              let (jsonData, _) = try? await URLSession.shared.data(from: url),
-              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-              let filesRaw = obj["files"] as? [[String: Any]] else {
-            log("Push: nao baixei push.json do PC"); return
-        }
+        let jsonData: Data
+        do {
+            if let package = package {
+                jsonData = try Data(contentsOf: package)
+            } else {
+                let url = URL(string: "http://100.108.92.19:8791/push.json")!
+                (jsonData, _) = try await URLSession.shared.data(from: url)
+            }
+        } catch { log("Push: " + error.localizedDescription); return }
+        guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              let filesRaw = obj["files"] as? [[String: Any]], !filesRaw.isEmpty,
+              UInt8(exactly: obj["pad"] as? Int ?? 0) != nil,
+              UInt8(exactly: obj["phoneType"] as? Int ?? 1) != nil,
+              package == nil || ((obj["type"] as? Int ?? 5) == 5 && (obj["phoneType"] as? Int ?? 1) == 1)
+        else { log("Push: pacote inválido"); return }
         let raw = obj["raw"] as? Bool ?? false
         let pad = UInt8(obj["pad"] as? Int ?? 0)
         var files: [(path: String, bytes: [UInt8])] = []
         for f in filesRaw {
             guard let path = f["path"] as? String, let b64 = f["b64"] as? String,
-                  let d = Data(base64Encoded: b64) else { continue }
+                  !path.isEmpty, path.utf8.count <= 65529, let d = Data(base64Encoded: b64), !d.isEmpty else { log("Push: arquivo inválido"); return }
             files.append((path, raw ? [UInt8](d) : alignCRC([UInt8](d), pad: pad)))
         }
         if (obj["order"] as? String) != "given" {
@@ -582,6 +709,7 @@ extension BLEManager {
         let slice = min(2048, maxData > 0 ? maxData : 2048)
         log("ENTIRE_START ok: version=\(version) blockLength=\(blockLength) slice=\(slice)")
         if version > 0 {
+            guard blockLength > 0 else { log("Bloco inválido"); return }
             let blocks = files.reduce(0) { $0 + ($1.bytes.count + blockLength - 1) / blockLength }
             let r = await sifliSendWait(cmd: 13, data: u32le(blocks), expect: 14)
             guard resultOf(r) == 0 else { log("Push abortado no FILE_SPACE"); return }
@@ -606,6 +734,7 @@ extension BLEManager {
                 } else if resultOf(rd) == 4, let rd = rd, rd.count >= 8 {
                     let expected = Int(rd[4]) | Int(rd[5]) << 8 | Int(rd[6]) << 16 | Int(rd[7]) << 24
                     log("Retransmitir \(file.path) do indice \(expected)")
+                    guard expected >= 1, expected <= index else { log("Índice inválido"); return }
                     index = expected; offset = (index - 1) * slice
                 } else {
                     log("Push abortado FILE_DATA \(file.path) idx \(index) result=\(resultOf(rd) ?? -1)")
@@ -626,7 +755,10 @@ extension BLEManager {
 
 extension BLEManager {
     // Teste de caminho: ENTIRE_START + FILE_SPACE + 1 FILE_START + TERMINATE. Nao envia dado.
-    func sifliPathTest(type: Int, phoneType: Int, path: String, size: Int) async {
+    @MainActor func sifliPathTest(type: Int, phoneType: Int, path: String, size: Int) async {
+        guard !pushBusy else { log("SiFli ocupado"); return }
+        pushBusy = true
+        defer { pushBusy = false }
         guard let (p, ch) = sifliChar() else { log("PathTest: nao conectado/sem 0200"); return }
         p.setNotifyValue(true, for: ch)
         try? await Task.sleep(nanoseconds: 500_000_000)
