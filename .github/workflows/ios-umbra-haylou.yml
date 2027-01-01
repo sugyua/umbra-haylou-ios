@@ -30,7 +30,10 @@ jobs:
 
       - name: Build Umbra Haylou IPA (unsigned)
         run: |
-          set -eux
+          set -ux
+          exec > >(tee /tmp/build.log) 2>&1
+          trap 'rc=$?; if [ $rc -ne 0 ]; then grep -E "error:|Error|failed|Undefined" /tmp/build.log | head -20 | while IFS= read -r l; do echo "::error::$l"; done; fi' EXIT
+          set -e
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           ROOT="/tmp/umbra-package"
           APP="$ROOT/Payload/UmbraHaylou.app"
