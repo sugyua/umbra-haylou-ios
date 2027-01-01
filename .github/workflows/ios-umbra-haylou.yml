@@ -57,7 +57,7 @@ jobs:
             UmbraHaylou/*.swift \
             -o "$APP/UmbraHaylou"
           echo /tmp/haylou.swiftconstvalues > /tmp/haylou-constants.txt
-          xcrun appintentsmetadataprocessor --toolchain-dir "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain" --module-name UmbraHaylou --sdk-root "$SDK" --target-triple arm64-apple-ios16.0 --deployment-target 16.0 --platform-family iOS --output "$APP" --binary-file "$APP/UmbraHaylou" --swift-const-vals-list /tmp/haylou-constants.txt
+          xcrun appintentsmetadataprocessor --toolchain-dir "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain" --module-name UmbraHaylou --sdk-root "$SDK" --target-triple arm64-apple-ios16.0 --deployment-target 16.0 --platform-family iOS --output "$APP" --binary-file "$APP/UmbraHaylou" --swift-const-vals-list /tmp/haylou-constants.txt --source-files UmbraHaylou/App.swift --source-files UmbraHaylou/BLEManager.swift --source-files UmbraHaylou/ContentView.swift --source-files UmbraHaylou/HealthExtras.swift --source-files UmbraHaylou/Readings.swift --source-files UmbraHaylou/Shortcuts.swift
           test -d "$APP/Metadata.appintents"
           python3 teste.py --teste
           python3 teste.py --empacotar "$APP/Faces"
