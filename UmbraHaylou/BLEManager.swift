@@ -14,89 +14,36 @@ final class BLEManager: NSObject, ObservableObject {
     @Published var scanning = false
     @Published var devices: [FoundDevice] = []
     @Published var connectedName: String? = nil
-    @Published var battery: Int? = nil { didSet { record("Bateria (%)", battery); updateBatteryEstimate(battery) } }
-    @Published var heartRate: Int? = nil { didSet { record("BPM", heartRate) } }
-    @Published var steps: Int? = nil { didSet { record("Passos", steps) } }
+    @Published var battery: Int? = nil { didSet { record(.battery, battery) } }
+    @Published var heartRate: Int? = nil { didSet { record(.bpm, heartRate) } }
+    @Published var steps: Int? = nil { didSet { record(.steps, steps) } }
     @Published var logLines: [String] = []
     @Published var liveLogOn = true
     @Published var liveLogStatus = "log ao vivo: ligando"
 
     @Published var healthHistory: [String] = []
-    @Published var batteryEstimateText = "Estimativa: coletando leituras"
     @Published var pushBusy = false
     private var manualDisconnect = false
     private var retry: DispatchWorkItem?
     private var retryDelay = 1
     private var pushWaiters: [Int: ([UInt8]?) -> Void] = [:]
 
-    private func record(_ label: String, _ value: Int?) {
+    let lossLocation = LossLocation()
+
+    private func record(_ metric: Metric, _ value: Int?) {
         guard let value = value else { return }
+        let label = metric.label
+        if !Readings.shared.append(Reading(metric: metric, value: value, date: Date())) { log("Falha ao salvar leitura de " + label) }
+        if metric == .battery { BatteryAlert.receive(value) }
         healthHistory.insert("\(Date().formatted(date: .omitted, time: .standard))  \(label)  \(value)", at: 0)
         healthHistory = Array(healthHistory.prefix(60))
     }
 
     func refreshHealth() {
         guard writeChar != nil, connected?.state == .connected, !pushBusy else { return }
-        let probes: [(UInt8, [UInt8])] = [(0x08, [1, 0]), (0x54, [2, 0, 0]), (0x62, [1, 0])]
-        for (idx, probe) in probes.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(idx) * 0.7) { [weak self] in
-                self?.sendRequest(subject: probe.0, payload: probe.1)
-            }
-        }
-    }
-
-
-    // Estimativa de bateria (port de bateria_estimativa.py): trecho apos ultima
-    // recarga (subida >2pp), taxa ponta a ponta, sem chute sem queda observada.
-    private func updateBatteryEstimate(_ value: Int?) {
-        guard let value = value, (0...100).contains(value) else { return }
-        let key = "umbraBatteryReadings"
-        var readings: [[Double]] = []
-        if let data = UserDefaults.standard.data(forKey: key),
-           let decoded = try? JSONDecoder().decode([[Double]].self, from: data) { readings = decoded }
-        let now = Date().timeIntervalSince1970
-        if let last = readings.last, Int(last[1]) == value, now - last[0] < 3600 {
-            // mesma leitura recente: nao grava de novo
-        } else {
-            readings.append([now, Double(value)])
-            readings = Array(readings.suffix(500))
-            if let data = try? JSONEncoder().encode(readings) {
-                UserDefaults.standard.set(data, forKey: key)
-            }
-        }
-        var trecho: [[Double]] = [readings[0]]
-        var minimo = readings[0][1]
-        var carregando = false
-        var pico: [Double]? = nil
-        var anterior = readings[0]
-        for ponto in readings.dropFirst() {
-            if ponto[1] > anterior[1] {
-                if ponto[1] - minimo > 2 {
-                    carregando = true; trecho = [ponto]; minimo = ponto[1]
-                }
-                if carregando, pico == nil || ponto[1] >= pico![1] { pico = ponto }
-            } else {
-                if carregando, let p = pico { trecho = [p]; minimo = p[1] }
-                carregando = false; pico = nil
-                trecho.append(ponto); minimo = min(minimo, ponto[1])
-            }
-            anterior = ponto
-        }
-        if carregando, let p = pico { trecho = [p] }
-        let alerta = value < 20 ? " — bateria baixa!" : ""
-        guard trecho.count >= 2 else {
-            batteryEstimateText = "Estimativa: coletando leituras" + alerta; return
-        }
-        let duracaoH = (trecho.last![0] - trecho.first![0]) / 3600
-        let queda = trecho.first![1] - trecho.last![1]
-        guard duracaoH > 0, queda > 0 else {
-            batteryEstimateText = "Estimativa: sem queda observada ainda" + alerta; return
-        }
-        let taxa = queda / (duracaoH / 24)
-        let dias = Double(value) / taxa
-        let confianca = (duracaoH >= 72 && queda >= 10) ? "alta" : (duracaoH >= 24 && queda >= 3) ? "média" : "baixa"
-        batteryEstimateText = String(format: "Estimativa: ~%.1f dias restantes (%.1f%%/dia, confiança %@)%@",
-                                     dias, taxa, confianca, alerta)
+        sendRequest(subject: 0x08, payload: [1, 0])
+        sendRequest(subject: 0x54, payload: [2, 0, 0])
+        sendRequest(subject: 0x62, payload: [1, 0])
     }
 
     private var central: CBCentralManager!
@@ -249,6 +196,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     private func lostConnection(_ peripheral: CBPeripheral) {
         guard connected?.identifier == peripheral.identifier else { return }
+        if !manualDisconnect, connectedName != nil { lossLocation.disconnected() }
         connected = nil
         writeChar = nil
         connectedName = nil

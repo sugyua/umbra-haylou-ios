@@ -1,4 +1,4 @@
-name: Umbra Haylou iOS 0.2.0
+name: Umbra Haylou iOS 0.2.1
 # rebuild: cancelado na fila
 # rebuild 2: runs anteriores cancelados na fila do runner macOS
 
@@ -11,7 +11,6 @@ on:
     paths:
       - "UmbraHaylou/**"
       - ".github/workflows/ios-umbra-haylou.yml"
-      - "teste.py"
 
 permissions:
   contents: write
@@ -36,7 +35,9 @@ jobs:
           ROOT="/tmp/umbra-package"
           APP="$ROOT/Payload/UmbraHaylou.app"
           mkdir -p "$APP"
-          swiftc -parse-as-library \
+          echo '["AppIntent","AppShortcutsProvider"]' > /tmp/haylou-protocols.json
+          echo '{"":{"const-values":"/tmp/haylou.swiftconstvalues"}}' > /tmp/haylou-outputs.json
+          swiftc -whole-module-optimization -parse-as-library \
             -target arm64-apple-ios16.0 \
             -sdk "$SDK" \
             -O \
@@ -44,8 +45,12 @@ jobs:
             -framework CoreBluetooth \
             -framework UIKit \
             -framework Foundation \
-            UmbraHaylou/App.swift UmbraHaylou/BLEManager.swift UmbraHaylou/ContentView.swift \
+            -module-name UmbraHaylou -emit-const-values -Xfrontend -const-gather-protocols-file -Xfrontend /tmp/haylou-protocols.json -output-file-map /tmp/haylou-outputs.json \
+            UmbraHaylou/*.swift \
             -o "$APP/UmbraHaylou"
+          echo /tmp/haylou.swiftconstvalues > /tmp/haylou-constants.txt
+          xcrun appintentsmetadataprocessor --toolchain-dir "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain" --module-name UmbraHaylou --sdk-root "$SDK" --target-triple arm64-apple-ios16.0 --deployment-target 16.0 --platform-family iOS --output "$APP" --binary-file "$APP/UmbraHaylou" --swift-const-vals-list /tmp/haylou-constants.txt
+          test -d "$APP/Metadata.appintents"
           python3 teste.py --teste
           python3 teste.py --empacotar "$APP/Faces"
           cp UmbraHaylou/Info.plist "$APP/Info.plist"
@@ -72,11 +77,11 @@ jobs:
         run: |
           set -eux
           cp UmbraHaylou/AppIcon60x60@3x.png /tmp/icon.png
-          gh release create umbra-haylou-v0.2.0 \
+          gh release create umbra-haylou-v0.2.1 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Umbra Haylou 0.2.0" \
-            --notes "0.2.0: galeria UMBRA-01/02 com envio pelo app (pacotes embutidos), aba Saude ao vivo com historico e estimativa de bateria, reconexao automatica reforcada, tema Umbrella. Canal de ordens do PC e log ao vivo mantidos." \
-            || gh release upload umbra-haylou-v0.2.0 \
+            --title "Umbra Haylou 0.2.1" \
+            --notes "Histórico de saúde, alertas, atalhos e mapa da última desconexão." \
+            || gh release upload umbra-haylou-v0.2.1 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" --clobber

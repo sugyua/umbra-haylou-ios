@@ -125,8 +125,6 @@ struct FaceTab: View {
                     if let package = package { Task { await ble.sifliPush(package: package) } }
                 }.buttonStyle(.borderedProminent)
                 .disabled(package == nil || ble.connectedName == nil || ble.pushBusy)
-                Text("Antes de enviar, deixe outro mostrador ativo no relógio (não sobrescreva o ativo).")
-                    .font(.footnote).foregroundStyle(.orange)
                 Text(package == nil ? "Pacote ainda indisponível" :
                      (ble.connectedName == nil ? "Conecte o relógio para enviar" : "Acompanhe o envio no log do relógio"))
                     .font(.footnote)
@@ -222,12 +220,8 @@ struct HealthTab: View {
     var body: some View {
         NavigationStack {
             List {
-                Section(ble.connectedName ?? "Relógio desconectado") {
-                    metric("BPM", ble.heartRate)
-                    metric("Passos", ble.steps)
-                    metric("Bateria (%)", ble.battery)
-                    Text(ble.batteryEstimateText).font(.footnote).foregroundStyle(.secondary)
-                }
+                Text(ble.connectedName ?? "Relógio desconectado")
+                HealthExtras(location: ble.lossLocation)
                 Section("Histórico da sessão") {
                     ForEach(ble.healthHistory.indices, id: \.self) { Text(ble.healthHistory[$0]) }
                 }
@@ -241,11 +235,4 @@ struct HealthTab: View {
         }
     }
 
-    private func metric(_ label: String, _ value: Int?) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Text(value.map { String($0) } ?? "—").font(.largeTitle.monospacedDigit()).foregroundStyle(.green)
-        }.accessibilityElement(children: .combine)
-    }
 }
