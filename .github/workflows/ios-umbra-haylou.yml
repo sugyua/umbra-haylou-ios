@@ -93,3 +93,4 @@ jobs:
             || gh release upload umbra-haylou-v0.2.1 \
             /tmp/UmbraHaylou-iOS-unsigned.ipa /tmp/icon.png \
             --repo "$GITHUB_REPOSITORY" --clobber
+# rebuild fila macos
